@@ -80,11 +80,18 @@ const registrationSchema = z.object({
   submissionToken: z.string().uuid()
 });
 
+const MAX_PUBLIC_CAPACITY = 100000;
+const publicLotteryRange = { lte: MAX_PUBLIC_CAPACITY };
+
 function authRequired(req, res, next) {
   const token = req.cookies.admin_token;
   if (!token) return res.status(401).json({ error: "Silakan login sebagai administrator." });
   try {
-    req.admin = jwt.verify(token, JWT_SECRET);
+    const admin = jwt.verify(token, JWT_SECRET);
+    if (typeof admin.sub !== "string" || typeof admin.username !== "string") {
+      throw new Error("Invalid admin session");
+    }
+    req.admin = admin;
     next();
   } catch {
     res.clearCookie("admin_token");
@@ -102,10 +109,9 @@ app.get("/api/health", async (_req, res) => {
 });
 
 app.get("/api/public/status", async (_req, res) => {
-  const [registered, available] = await Promise.all([
-    prisma.guest.count(),
-    prisma.lotteryNumber.count({ where: { isUsed: false } })
-  ]);
+  const available = await prisma.lotteryNumber.count({
+    where: { isUsed: false, number: publicLotteryRange }
+  });
   const alreadyRegistered = Boolean(await prisma.guest.findUnique({ where: { deviceId: _req.deviceId }, select: { id: true } }));
   res.json({ full: available === 0, alreadyRegistered });
 });
@@ -127,7 +133,7 @@ app.get("/api/public/my-registration", async (req, res) => {
   }
 });
 
-app.post("/api/register", registrationLimiter, async (req, res) => {
+async function saveRegistration(req, res, { admin = false } = {}) {
   const parsed = registrationSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "Periksa kembali data yang wajib diisi dan format nomor handphone." });
@@ -139,25 +145,39 @@ app.post("/api/register", registrationLimiter, async (req, res) => {
       // Idempotency: retrying the same request token returns its original registration.
       await tx.$queryRaw`SELECT 1 AS acquired FROM pg_advisory_xact_lock(20261225)`;
       const existing = await tx.guest.findUnique({ where: { submissionToken: data.submissionToken } });
-      if (existing) return existing;
-      const deviceGuest = await tx.guest.findUnique({ where: { deviceId: req.deviceId } });
-      if (deviceGuest) throw new Error("DEVICE_ALREADY_REGISTERED");
+      const deviceId = admin ? null : req.deviceId;
+      if (existing) {
+        if (existing.deviceId !== deviceId) throw new Error("SUBMISSION_CONFLICT");
+        return existing;
+      }
+      if (!admin) {
+        const deviceGuest = await tx.guest.findUnique({ where: { deviceId } });
+        if (deviceGuest) throw new Error("DEVICE_ALREADY_REGISTERED");
+      }
 
-      // Lock one available number. SKIP LOCKED allows concurrent registrations to
-      // claim different numbers without assigning the same number twice.
+      // Admins may reuse released overflow numbers when the public pool is full.
       const rows = await tx.$queryRaw`
-        SELECT number FROM "LotteryNumber"
-        WHERE "isUsed" = false
-        ORDER BY random()
+        SELECT lottery.number FROM "LotteryNumber" AS lottery
+        WHERE lottery."isUsed" = false
+          AND (${admin} OR lottery.number <= ${MAX_PUBLIC_CAPACITY})
+          AND NOT EXISTS (
+            SELECT 1 FROM "Guest" AS guest WHERE guest."lotteryNumber" = lottery.number
+          )
+        ORDER BY (lottery.number > ${MAX_PUBLIC_CAPACITY}), random()
         LIMIT 1
         FOR UPDATE SKIP LOCKED
       `;
-      if (!rows.length) throw new Error("LOTTERY_FULL");
-      const number = rows[0].number;
-      await tx.lotteryNumber.update({
-        where: { number },
-        data: { isUsed: true, assignedAt: new Date() }
-      });
+      let number = rows[0]?.number;
+      if (number !== undefined) {
+        await tx.lotteryNumber.update({
+          where: { number },
+          data: { isUsed: true, assignedAt: new Date() }
+        });
+      } else if (admin) {
+        number = await createOverflowTicket(tx);
+      } else {
+        throw new Error("LOTTERY_FULL");
+      }
       return tx.guest.create({
         data: {
           lotteryNumber: number,
@@ -169,7 +189,7 @@ app.post("/api/register", registrationLimiter, async (req, res) => {
           informationSource: data.informationSource || null,
           informationSourceOther: data.informationSource === "Lainnya" ? (data.informationSourceOther || null) : null,
           submissionToken: data.submissionToken,
-          deviceId: req.deviceId
+          deviceId
         }
       });
     }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000, maxWait: 10000 });
@@ -181,10 +201,28 @@ app.post("/api/register", registrationLimiter, async (req, res) => {
   } catch (error) {
     if (error.message === "DEVICE_ALREADY_REGISTERED") return res.status(409).json({ error: "Perangkat/browser ini sudah digunakan untuk mendaftarkan satu peserta. Hubungi panitia jika ingin mengubah data." });
     if (error.message === "LOTTERY_FULL") return res.status(409).json({ error: "Mohon maaf, kuota peserta sudah penuh." });
-    if (error.code === "P2002") return res.status(409).json({ error: "Perangkat/browser ini sudah pernah mendaftar atau permintaan terdeteksi duplikat." });
+    if (error.code === "P2002" || error.message === "SUBMISSION_CONFLICT") return res.status(409).json({ error: "Permintaan registrasi terdeteksi duplikat." });
     console.error("Registration error:", { code: error.code, message: error.message, meta: error.meta, stack: error.stack });
     res.status(500).json({ error: "Registrasi belum berhasil disimpan. Silakan coba kembali." });
   }
+}
+
+async function createOverflowTicket(tx) {
+  // Keep overflow tickets outside the configurable public pool, within PostgreSQL Int.
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const number = crypto.randomInt(MAX_PUBLIC_CAPACITY + 1, 2147483648);
+    const result = await tx.lotteryNumber.createMany({
+      data: [{ number, isUsed: true, assignedAt: new Date() }],
+      skipDuplicates: true
+    });
+    if (result.count === 1) return number;
+  }
+  throw new Error("OVERFLOW_ALLOCATION_FAILED");
+}
+
+app.post("/api/register", registrationLimiter, (req, res) => saveRegistration(req, res));
+app.post("/api/admin/guests", authRequired, sameOriginRequired, (req, res) => {
+  return saveRegistration(req, res, { admin: true });
 });
 
 app.post("/api/admin/login", loginLimiter, async (req, res) => {
@@ -211,16 +249,19 @@ app.post("/api/admin/logout", authRequired, (_req, res) => {
 app.get("/api/admin/me", authRequired, (req, res) => res.json({ username: req.admin.username }));
 
 app.get("/api/admin/dashboard", authRequired, async (_req, res) => {
-  const [registered, available, capacity] = await Promise.all([
+  const [registered, available, capacity, reserved, overflowGuests] = await Promise.all([
     prisma.guest.count(),
-    prisma.lotteryNumber.count({ where: { isUsed: false } }),
-    prisma.lotteryNumber.count()
+    prisma.lotteryNumber.count({ where: { isUsed: false, number: publicLotteryRange } }),
+    prisma.lotteryNumber.count({ where: { number: publicLotteryRange } }),
+    prisma.lotteryNumber.count({ where: { isUsed: true } }),
+    prisma.guest.count({ where: { lotteryNumber: { gt: MAX_PUBLIC_CAPACITY } } })
   ]);
   // Guest records are the source of truth. A stale isUsed flag must not be
   // presented as a real registration; the repair action below fixes the pool.
   const used = registered;
-  const outOfSync = capacity - available !== registered;
-  res.json({ registered, available, used, capacity, outOfSync, progress: capacity ? Math.round(registered / capacity * 100) : 0 });
+  const outOfSync = reserved !== registered;
+  const progress = capacity ? Math.round((registered - overflowGuests) / capacity * 100) : 0;
+  res.json({ registered, available, used, capacity, outOfSync, progress });
 });
 
 // Repair orphaned reserved numbers without deleting any guest records.
@@ -229,18 +270,19 @@ app.post("/api/admin/guests/reconcile", authRequired, sameOriginRequired, async 
   try {
     const result = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 AS acquired FROM pg_advisory_xact_lock(20261225)`;
-      const guests = await tx.guest.findMany({ select: { lotteryNumber: true } });
-      const assigned = guests.map((g) => g.lotteryNumber);
-      const released = await tx.lotteryNumber.updateMany({
-        where: { isUsed: true, ...(assigned.length ? { number: { notIn: assigned } } : {}) },
-        data: { isUsed: false, assignedAt: null }
-      });
-      // When there are no guest records, release ALL reserved numbers.
-      const restored = assigned.length ? await tx.lotteryNumber.updateMany({
-        where: { number: { in: assigned }, isUsed: false },
-        data: { isUsed: true }
-      }) : { count: 0 };
-      return { released: released.count, restored: restored.count, registered: guests.length };
+      const released = await tx.$executeRaw`
+        UPDATE "LotteryNumber" AS lottery SET "isUsed" = false, "assignedAt" = NULL
+        WHERE lottery."isUsed" = true AND NOT EXISTS (
+          SELECT 1 FROM "Guest" AS guest WHERE guest."lotteryNumber" = lottery.number
+        )
+      `;
+      const restored = await tx.$executeRaw`
+        UPDATE "LotteryNumber" AS lottery SET "isUsed" = true
+        WHERE lottery."isUsed" = false AND EXISTS (
+          SELECT 1 FROM "Guest" AS guest WHERE guest."lotteryNumber" = lottery.number
+        )
+      `;
+      return { released, restored, registered: await tx.guest.count() };
     }, { timeout: 60000, maxWait: 15000 });
     console.info("Guest allocation reconciliation", { admin: req.admin.username, ...result });
     res.json({ success: true, ...result });
@@ -254,23 +296,23 @@ app.post("/api/admin/guests/reconcile", authRequired, sameOriginRequired, async 
 // This prevents a capacity change or reset racing an incoming registration.
 app.put("/api/admin/lottery/capacity", authRequired, sameOriginRequired, async (req, res) => {
   const capacity = req.body?.capacity;
-  if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100000) {
+  if (!Number.isInteger(capacity) || capacity < 1 || capacity > MAX_PUBLIC_CAPACITY) {
     return res.status(400).json({ error: "Kapasitas peserta harus berupa angka antara 1 dan 100.000." });
   }
   try {
     const result = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT 1 AS acquired FROM pg_advisory_xact_lock(20261225)`;
-      const highestUsed = await tx.lotteryNumber.findFirst({ where: { isUsed: true }, orderBy: { number: "desc" } });
+      const highestUsed = await tx.lotteryNumber.findFirst({ where: { isUsed: true, number: publicLotteryRange }, orderBy: { number: "desc" } });
       if (highestUsed && highestUsed.number > capacity) throw new Error("CAPACITY_IN_USE");
-      const current = await tx.lotteryNumber.count();
+      const current = await tx.lotteryNumber.count({ where: { number: publicLotteryRange } });
       if (capacity > current) {
         // Create the missing numbers without changing previously assigned numbers.
         const rows = Array.from({ length: capacity - current }, (_, i) => ({ number: current + i + 1 }));
         await tx.lotteryNumber.createMany({ data: rows, skipDuplicates: true });
       } else if (capacity < current) {
-        await tx.lotteryNumber.deleteMany({ where: { number: { gt: capacity }, isUsed: false } });
+        await tx.lotteryNumber.deleteMany({ where: { number: { gt: capacity, ...publicLotteryRange }, isUsed: false } });
       }
-      return { capacity: await tx.lotteryNumber.count() };
+      return { capacity: await tx.lotteryNumber.count({ where: { number: publicLotteryRange } }) };
     }, { timeout: 30000, maxWait: 10000 });
     console.info("Lottery capacity updated", { admin: req.admin.username, capacity: result.capacity });
     res.json({ success: true, ...result });
@@ -293,7 +335,7 @@ app.post("/api/admin/lottery/reset", authRequired, sameOriginRequired, async (re
         where: { OR: [{ isUsed: true }, { assignedAt: { not: null } }] },
         data: { isUsed: false, assignedAt: null }
       });
-      return { deletedRegistrations: removed.count, capacity: await tx.lotteryNumber.count() };
+      return { deletedRegistrations: removed.count, capacity: await tx.lotteryNumber.count({ where: { number: publicLotteryRange } }) };
     }, { timeout: 60000, maxWait: 15000 });
     console.warn("Lottery and guest registrations reset", { admin: req.admin.username, ...result });
     res.json({ success: true, ...result });

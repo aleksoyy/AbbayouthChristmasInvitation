@@ -36,6 +36,69 @@ document.getElementById("logoutBtn").onclick=async()=>{await api("/api/admin/log
 document.getElementById("qrBtn").onclick=async()=>{const r=await api("/api/admin/qr");if(!r.ok)return alert("QR tidak dapat dibuat");const blob=await r.blob();document.getElementById("qrImage").src=URL.createObjectURL(blob);document.getElementById("qrModal").classList.remove("hidden");};document.getElementById("closeQr").onclick=()=>document.getElementById("qrModal").classList.add("hidden");
 checkSession();
 
+const addGuestForm = document.getElementById("addGuestForm");
+const addGuestDialog = document.getElementById("addGuestDialog");
+const addGuestMessage = document.getElementById("addGuestMessage");
+const addGuestError = document.getElementById("addGuestError");
+const openGuestBtn = document.getElementById("openGuestBtn");
+const cancelGuestBtn = document.getElementById("cancelGuestBtn");
+const saveGuestBtn = addGuestForm.querySelector('button[type="submit"]');
+const guestSource = document.getElementById("guestSource");
+const guestOtherSourceField = document.getElementById("guestOtherSourceField");
+let guestSubmissionToken;
+
+function updateGuestSource() {
+  guestOtherSourceField.classList.toggle("hidden", guestSource.value !== "Lainnya");
+}
+
+guestSource.addEventListener("change", updateGuestSource);
+openGuestBtn.addEventListener("click", () => {
+  addGuestError.textContent = "";
+  addGuestError.className = "alert";
+  addGuestDialog.showModal();
+});
+cancelGuestBtn.addEventListener("click", () => addGuestDialog.close());
+addGuestDialog.addEventListener("cancel", (event) => {
+  if (saveGuestBtn.disabled) event.preventDefault();
+});
+addGuestForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (saveGuestBtn.disabled) return;
+  addGuestError.className = "alert";
+  addGuestError.textContent = "";
+  saveGuestBtn.disabled = true;
+  cancelGuestBtn.disabled = true;
+
+  try {
+    guestSubmissionToken ??= crypto.randomUUID();
+    const data = Object.fromEntries(new FormData(addGuestForm));
+    data.submissionToken = guestSubmissionToken;
+    const response = await api("/api/admin/guests", {
+      method: "POST",
+      body: JSON.stringify(data)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Gagal menambahkan peserta.");
+
+    guestSubmissionToken = undefined;
+    addGuestForm.reset();
+    updateGuestSource();
+    addGuestDialog.close();
+    const { fullName, lotteryNumber } = result.guest;
+    addGuestMessage.textContent = `${fullName} berhasil ditambahkan. Nomor undian ${String(lotteryNumber).padStart(3, "0")}.`;
+    addGuestMessage.classList.remove("hidden");
+    page = 1;
+    await loadAll();
+  } catch (error) {
+    if (dashboardView.classList.contains("hidden")) addGuestDialog.close();
+    addGuestError.textContent = error.message;
+    addGuestError.className = "alert error";
+  } finally {
+    saveGuestBtn.disabled = false;
+    cancelGuestBtn.disabled = false;
+  }
+});
+
 function settingsNotice(message){const el=document.getElementById("lotterySettingsMessage");el.textContent=message;el.classList.remove("hidden");}
 document.getElementById("saveCapacityBtn").addEventListener("click",async()=>{
   const input=document.getElementById("ticketCapacity");const capacity=Number(input.value);

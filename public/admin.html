@@ -1,4 +1,10 @@
-<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin | Abbayouth Christmas</title><link rel="icon" type="image/png" href="/abbayouth-logo.png"><link rel="stylesheet" href="/styles.css"></head>
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin | Abbayouth Christmas</title><link rel="icon" type="image/png" href="/abbayouth-logo.png"><link rel="stylesheet" href="/styles.css">
+  <style>
+    #addGuestDialog { width: min(620px, calc(100% - 32px)); max-height: calc(100dvh - 32px); overflow: auto; }
+    #addGuestDialog::backdrop { background: rgb(13 28 65 / 65%); }
+    .guest-form-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  </style>
+</head>
 <body class="admin-body"><div id="loginView" class="login-card">
   <div class="brand"><div class="brand-mark"><img src="/abbayouth-logo.png" alt="Logo Abbayouth" width="76" height="76"></div><div class="eyebrow">Administrator</div><h1>Abbayouth Christmas</h1><p>Hope Found Me · Masuk untuk mengelola registrasi pengunjung.</p></div>
   <form id="loginForm"><div class="field"><label>Username</label><input name="username" required autocomplete="username"></div><div class="field"><label>Password</label><input name="password" type="password" required autocomplete="current-password"></div><div id="loginError" class="alert"></div><button class="btn btn-primary">LOGIN</button></form>
@@ -6,10 +12,10 @@
 <main id="dashboardView" class="admin-wrap hidden">
   <header class="admin-header"><div><div class="eyebrow">Hope Found Me · Event Management</div><h1>Abbayouth Christmas</h1><p>Selamat datang, <span id="adminName">Admin</span>. Berikut ringkasan registrasi pengunjung.</p></div><div style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn-outline" id="qrBtn">QR REGISTRASI</button><button class="btn-outline" id="refreshBtn">REFRESH</button><button class="btn-dark" id="exportBtn">DOWNLOAD EXCEL ↓</button><button class="btn-outline" id="logoutBtn">LOGOUT</button></div></header>
   <section class="stats">
-    <div class="stat"><span>Total Guest Capacity</span><strong id="registered">0</strong></div>
-    <div class="stat"><span>Available Guest Slots</span><strong id="available">500</strong></div>
+    <div class="stat"><span>Kapasitas Registrasi Publik</span><strong id="registered">0</strong></div>
+    <div class="stat"><span>Kuota Publik Tersedia</span><strong id="available">0</strong></div>
     <div class="stat"><span>Registered Guests</span><strong id="used">0</strong></div>
-    <div class="stat"><span>Guest Registration Progress</span><strong id="progressText">0%</strong><div class="progress"><div id="progressBar"></div></div></div>
+    <div class="stat"><span>Kapasitas Publik Terpakai</span><strong id="progressText">0%</strong><div class="progress"><div id="progressBar"></div></div></div>
   </section>
   <section class="data-card" style="margin-bottom:18px">
     <div class="data-top"><h2>Pengaturan Guest</h2><span class="muted">Hanya administrator</span></div>
@@ -24,7 +30,38 @@
     </div>
     <div id="guestSyncWarning" class="admin-notice hidden" role="status"></div><div id="lotterySettingsMessage" class="admin-notice hidden" role="status" aria-live="polite"></div>
   </section>
-  <section class="data-card"><div class="data-top"><h2>Guest Registration Data</h2><span class="muted" id="totalLabel">0 data</span></div>
+  <dialog id="addGuestDialog" class="data-card" aria-labelledby="addGuestTitle">
+    <div class="data-top"><h2 id="addGuestTitle">Tambah Peserta</h2></div>
+    <form id="addGuestForm">
+      <div class="form-grid">
+        <div class="field"><label for="guestFullName">Nama Lengkap *</label><input id="guestFullName" name="fullName" required minlength="2" maxlength="150" autofocus></div>
+        <div class="field"><label for="guestPhone">Nomor Handphone *</label><input id="guestPhone" name="phoneNumber" type="tel" required maxlength="20" pattern="(?:\+62|62|0)[0-9]{7,15}" placeholder="Contoh: 081234567890"></div>
+        <div class="field full"><label for="guestAddress">Alamat</label><textarea id="guestAddress" name="address" maxlength="1000"></textarea></div>
+        <div class="field"><label for="guestMentor">Nama Pemurid</label><input id="guestMentor" name="mentorName" maxlength="150"></div>
+        <div class="field"><label for="guestChurch">Gereja Asal</label><input id="guestChurch" name="churchName" maxlength="200"></div>
+        <div class="field">
+          <label for="guestSource">Sumber Informasi</label>
+          <select id="guestSource" name="informationSource">
+            <option value="">Pilih sumber informasi</option>
+            <option>Instagram</option><option>TikTok</option><option>WhatsApp</option>
+            <option>Teman / Keluarga</option><option>Gereja</option><option>Undangan</option><option>Lainnya</option>
+          </select>
+        </div>
+        <div class="field hidden" id="guestOtherSourceField"><label for="guestOtherSource">Sumber Informasi Lainnya</label><input id="guestOtherSource" name="informationSourceOther" maxlength="200"></div>
+      </div>
+      <div class="guest-form-actions">
+        <button class="btn-outline" id="cancelGuestBtn" type="button">BATAL</button>
+        <button class="btn-dark" type="submit">SIMPAN PESERTA</button>
+      </div>
+      <div id="addGuestError" class="alert" role="alert"></div>
+    </form>
+  </dialog>
+  <section class="data-card">
+    <div class="data-top">
+      <div><h2>Guest Registration Data</h2><span class="muted" id="totalLabel">0 data</span></div>
+      <button class="btn-dark" id="openGuestBtn" type="button" aria-haspopup="dialog">TAMBAH PESERTA</button>
+    </div>
+    <div id="addGuestMessage" class="admin-notice hidden" role="status" aria-live="polite"></div>
     <div class="toolbar"><input id="search" placeholder="Cari nama, handphone, undian..."><input type="date" id="from"><input type="date" id="to"><select id="sort"><option value="registeredAt">Waktu registrasi</option><option value="fullName">Nama</option><option value="lotteryNumber">Nomor undian</option></select><select id="direction"><option value="desc">Terbaru / Z–A</option><option value="asc">Terlama / A–Z</option></select><button class="btn-outline" id="filterBtn">FILTER</button></div>
     <div class="table-wrap"><table><thead><tr><th>No.</th><th>Nomor Undian</th><th>Nama</th><th>No. Handphone</th><th>Alamat</th><th>Nama Pemurid</th><th>Gereja Asal</th><th>Sumber Informasi</th><th>Waktu Registrasi (WIB)</th><th>Aksi</th></tr></thead><tbody id="guestRows"><tr><td colspan="9">Memuat data...</td></tr></tbody></table></div>
     <div class="pagination"><span id="pageInfo">Halaman 1</span><div style="display:flex;gap:8px"><button class="btn-outline" id="prevBtn">← Sebelumnya</button><button class="btn-outline" id="nextBtn">Selanjutnya →</button></div></div>
